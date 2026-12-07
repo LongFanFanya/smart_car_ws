@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>car_slam</name>
+  <version>0.0.1</version>
+
+  <description>
+    LD14 lidar driver and SLAM integration for the smart car.
+  </description>
+
+  <maintainer email="maintainer@example.com">
+    longrunfan
+  </maintainer>
+
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>tf2_ros</depend>
+  <depend>geometry_msgs</depend>
+
+  <!-- 定位用：由 launch 直接运行的节点，仅运行时依赖 -->
+  <exec_depend>nav2_amcl</exec_depend>
+  <exec_depend>nav2_map_server</exec_depend>
+  <exec_depend>nav2_lifecycle_manager</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

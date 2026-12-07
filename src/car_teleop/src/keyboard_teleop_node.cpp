@@ -202,12 +202,12 @@ public:
 
     if (speed_step > max_speed ||
         alpha_step > max_alpha ||
-        max_alpha > 0.32 ||
+        max_alpha > 0.8 ||
         input_timeout < 0.2)
     {
       throw std::invalid_argument(
         "Steps must not exceed limits; "
-        "max_alpha <= 0.32; input_timeout >= 0.2");
+        "max_alpha <= 0.8; input_timeout >= 0.2");
     }
   }
 
@@ -405,7 +405,7 @@ public:
   : Node("keyboard_teleop_node"),
     terminal_(terminal),
     logic_(
-      declare_parameter<double>("max_speed", 0.28),
+      declare_parameter<double>("max_speed", 0.8),
       declare_parameter<double>("speed_step", 0.05),
       declare_parameter<double>("max_alpha", 0.32),
       declare_parameter<double>("alpha_step", 0.04),
