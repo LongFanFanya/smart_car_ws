@@ -1,5 +1,1 @@
-/build/
-/install/
-/log/
-*.pgm
-*.yaml
+.DS_Store
