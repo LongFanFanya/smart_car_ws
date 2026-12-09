@@ -495,7 +495,7 @@ private:
         const geometry_msgs::msg::Twist::SharedPtr msg)
     {
         const double vx_ros = msg->linear.x;
-        const double wz_ros = -(msg->angular.z);
+        const double wz_ros = msg->angular.z;
 
         if (!std::isfinite(vx_ros) ||
             !std::isfinite(wz_ros))

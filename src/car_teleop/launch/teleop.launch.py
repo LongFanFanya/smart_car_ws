@@ -48,7 +48,7 @@ def generate_launch_description():
             description="底盘串口。固定名优先（udev 规则 /dev/stm32），也可用 /dev/ttyUSB0 或 "
                         "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"),
         DeclareLaunchArgument(
-            "launch_base", default_value="true",
+            "launch_base", default_value="false",
             description="是否启动底盘 car_base_node；底盘已在别处（如定位）启动时设为 false"),
 
         # ---- 手柄参数 ----
@@ -86,7 +86,7 @@ def generate_launch_description():
 
         # ---- 手柄 / 键盘共用 ----
         DeclareLaunchArgument(
-            "max_speed", default_value="0.88", description="最大线速度 m/s"),
+            "max_speed", default_value="0.25", description="最大线速度 m/s"),
         DeclareLaunchArgument(
             "max_alpha", default_value="0.32", description="最大转向角 rad"),
         DeclareLaunchArgument(

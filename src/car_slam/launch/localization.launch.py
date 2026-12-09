@@ -1,4 +1,4 @@
-"""已知地图定位一键启动：map_server + AMCL + 雷达驱动 + 底盘里程计。
+"""已知地图定位一键启动：map_server + AMCL + 雷达驱动 + 底盘里程计 + RViz。
 
 TF 链：
     map ──(AMCL)──> odom ──(car_base_node)──> base_link ──(lidar_node, 静态)──> laser_frame
@@ -7,6 +7,7 @@ TF 链：
     ros2 launch car_slam localization.launch.py
     ros2 launch car_slam localization.launch.py map:=/绝对路径/map.yaml
     ros2 launch car_slam localization.launch.py launch_base:=false   # 底盘已在别处启动
+    ros2 launch car_slam localization.launch.py launch_rviz:=false   # 不自动开 RViz
 
 启动后在 RViz 里用 "2D Pose Estimate" 给机器人一个初始位姿，AMCL 就会开始收敛。
 
@@ -29,9 +30,10 @@ from ament_index_python.packages import get_package_share_directory
 def generate_launch_description():
     pkg_share = get_package_share_directory("car_slam")
 
-    default_map = os.path.join(pkg_share, "map", "map_1796202049.yaml")
+    default_map = os.path.join(pkg_share, "map", "map_1796660080.yaml")
     amcl_params = os.path.join(pkg_share, "config", "amcl.yaml")
     map_server_params = os.path.join(pkg_share, "config", "map_server.yaml")
+    rviz_config = os.path.join(pkg_share, "rviz", "localization.rviz")
 
     use_sim_time = LaunchConfiguration("use_sim_time")
 
@@ -51,6 +53,9 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "lidar_port", default_value="/dev/ttyTHS1",
             description="激光雷达串口"),
+        DeclareLaunchArgument(
+            "launch_rviz", default_value="true",
+            description="是否自动启动 RViz"),
 
         # 1) 地图服务器：加载保存的地图，发布 /map
         Node(
@@ -113,5 +118,14 @@ def generate_launch_description():
             parameters=[{
                 "serial_port": LaunchConfiguration("serial_port"),
             }],
+        ),
+
+        # 6) RViz：加载预配置好的 localization.rviz
+        Node(
+            package="rviz2",
+            executable="rviz2",
+            name="rviz2",
+            arguments=["-d", rviz_config],
+            condition=IfCondition(LaunchConfiguration("launch_rviz")),
         ),
     ])
