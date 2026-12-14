@@ -1,254 +1,72 @@
-# smart_car_ws — 智能小车 ROS 2 工作区
+# 阿克曼小车实车导航与视觉跟随
 
-基于 **ROS 2 Humble** 的阿克曼（前轮转向）智能小车软件栈，跑在 NVIDIA Jetson（Tegra）上，涵盖底盘驱动、遥控、激光雷达、SLAM 建图 / 定位、视觉跟随五个模块。
+**ROS 2 Humble · C++17 · NVIDIA Jetson Orin Nano Super · STM32 · LD14**
 
----
+在室内工位间给小车指定一个地图目标，车要绕开通道里的障碍物，还要遵守前轮转向底盘的曲率限制。另一组实验用相机识别水瓶，根据目标偏移和深度估计控制小车靠近。
 
-## 目录
+**[观看 25 秒实车演示](docs/media/rover-demo.mp4)**　·　[下载 MP4](https://raw.githubusercontent.com/LongFanFanya/smart_car_ws/main/docs/media/rover-demo.mp4)　·　[实验记录与结果](docs/experiments.md)　·　[编译与无车演示](docs/run.md)　·　[导航调优笔记](阿克曼小车导航调优总结.md)
 
-- [硬件与平台](#硬件与平台)
-- [软件架构](#软件架构)
-- [TF 树与数据流](#tf-树与数据流)
-- [目录结构](#目录结构)
-- [依赖安装](#依赖安装)
-- [编译](#编译)
-- [运行](#运行)
-- [话题一览](#话题一览)
-- [关键参数说明](#关键参数说明)
-- [注意事项 / 踩坑](#注意事项--踩坑)
+[![小车从通道中绕过障碍物，右侧为 RViz 代价地图](docs/media/avoidance.gif)](docs/media/rover-demo.mp4)
 
----
+*左侧为实车，右侧为同一场景的 RViz 录屏，两路独立剪辑。该次录屏的 [Nav2 反馈从 active 变为 reached](docs/media/sparse.jpg)。*
 
-## 硬件与平台
+## 实车验证
 
-| 项目 | 说明 |
-|------|------|
-| 主控 | NVIDIA Jetson（Linux 5.15-tegra），Ubuntu 22.04 + ROS 2 Humble |
-| 底盘 | 阿克曼转向小车，STM32 下位机，串口 115200 8N1 |
-| 底盘串口 | `/dev/ttyUSB0` 或 udev 固定名 `/dev/stm32` |
-| 激光雷达 | LDROBOT LD14，串口 `/dev/ttyTHS1`（Jetson UART）|
-| 相机 | USB 相机（视觉跟随用）|
+| 场景 | 观察结果 | 查看依据 |
+| --- | --- | --- |
+| 激光建图 | 遥控采集 LD14 扫描与轮式里程计，逐步形成房间边界和工位轮廓 | [三个建图时刻](docs/media/mapping.jpg) |
+| 指定地图航点 | RViz 显示剩余 0.34 m，随后反馈 `reached` | [导航状态](docs/media/goal.jpg) |
+| 通道绕障 | 小车从单个障碍物旁绕过，导航反馈 `reached` | [实车与代价地图](docs/media/avoidance.gif) |
+| 密集障碍 | 实拍中车身穿过窄处，录屏最终为 `aborted`，保留作恢复行为分析 | [恢复次数与状态](docs/media/dense.jpg) |
+| 视觉引导 | 检测水瓶，画面显示目标框、水平偏移和深度估计，实车向目标靠近 | [视觉演示](docs/media/vision.gif) |
 
-> 底盘与 STM32 的串口协议：下发 `$WZ,vx,wz#`，反馈 `$DATA,VL,VR,VX,WZ,ALPHA#`（右转为正）。
+## 关键实现
 
----
+**1. 把 ROS 速度指令变成底盘能执行的运动**　[串口与里程计源码](src/car_base/src/car_base_node.cpp)
 
-## 软件架构
+`car_base_node` 在 ROS 左转为正和固件右转为正之间转换。它先将线速度限制在 ±0.8 m/s，再根据轴距 144 mm、轮距 162 mm 和右前轮转角约束限制曲率。线速度接近零时，角速度也归零。节点每 50 ms 下发一次指令，超过 300 ms 未收到新指令后发送零速。
 
-工作区由 4 个 ROS 2 包组成：
+里程计用底盘反馈的线速度和角速度做圆弧积分。小转角采用近似式，长于 0.3 s 的反馈空档跳过积分，避免用一帧速度推算整段丢失的运动。
 
-| 包 | 职责 | 主要节点 / 文件 |
-|----|------|-----------------|
-| `car_base` | 底盘驱动 + 轮式里程计 | `car_base_node`（串口、阿克曼里程计、`/odom` + TF）|
-| `car_teleop` | 手柄 / 键盘遥控 | `joy_teleop_node`、`keyboard_teleop_node` |
-| `car_slam` | 激光雷达驱动 + SLAM/定位配置 | `lidar_node`（LD14 → `/scan`）、slam_toolbox / AMCL / map_server 配置与 launch |
-| `car_vision` | 视觉目标跟随 | `vision_follow_node`（订阅 `/vision/target` → 发布 `/cmd_vel`）|
+**2. 让导航恢复动作适应阿克曼底盘**　[行为树 XML](src/car_slam/config/navigate_to_pose_ackermann.xml) · [导航监视器](src/car_slam/scripts/nav_monitor.py)
 
-### TF 树与数据流
+前轮转向小车无法原地旋转。项目调试采用 Smac Hybrid-A* 的 Reeds–Shepp 搜索和 Regulated Pure Pursuit 路径跟踪。定制行为树移除了原地旋转，保留清理代价地图、等待和倒车。监视脚本将定位、路径终点、速度和动作状态写入 CSV，便于区分规划失败、控制停滞与恢复重试。
 
-```
-map ──(AMCL)──> odom ──(car_base_node)──> base_link ──(lidar_node 静态)──> laser_frame
-```
+**3. 把视觉感知与运动控制分开**　[目标消息](src/car_vision/msg/Target.msg) · [C++ 跟随控制器](src/car_vision/src/vision_follow_node.cpp)
 
-- `car_base_node` 发布 **`odom → base_link`**（动态，来自轮式里程计）。
-- `lidar_node` 发布 **`base_link → laser_frame`**（静态，目前与 base_link 重合）。
-- SLAM 建图时由 **slam_toolbox** 发布 **`map → odom`**；已知地图定位时由 **AMCL** 发布 **`map → odom`**。
+外部 Python 检测程序发布 `/vision/target`。C++ 节点对深度和水平偏移进行低通滤波，再分别计算前进速度和角速度。控制周期为 50 ms，目标丢失或消息超过 0.5 s 未更新时，控制器将目标速度置零，按变化率限制减速。
 
-核心话题流：
+[![水瓶跟随实拍和检测窗口，绿色框为识别结果，竖线标出画面中心](docs/media/vision.gif)](docs/experiments.md)
 
-```
-手柄/键盘 ──/cmd_vel──> car_base_node ──串口──> STM32
-LD14 ──串口──> lidar_node ──/scan──> slam_toolbox / AMCL ──/map──> RViz
-相机 ──检测脚本──>/vision/target──> vision_follow_node ──/cmd_vel──> car_base_node
+## 系统结构
+
+```mermaid
+flowchart LR
+    L["LD14 雷达"] -->|/scan| M["SLAM Toolbox 建图"]
+    M -->|保存地图| A["地图服务与 AMCL 定位"]
+    L -->|/scan| A
+    A -->|map → odom| N["Nav2 规划与跟踪"]
+    L -->|/scan| N
+    C["相机与外部检测程序"] -->|/vision/target| V["视觉跟随"]
+    N -->|/cmd_vel| B["car_base_node"]
+    V -->|/cmd_vel| B
+    J["手柄或键盘"] -->|/cmd_vel| B
+    B <-->|UART| S["STM32 轮速闭环与转向"]
+    B -->|里程计与 TF| M
+    B -->|里程计与 TF| N
 ```
 
----
+导航、视觉跟随和遥控分别运行。它们共享 `/cmd_vel`，当前工作区没有自动仲裁或巡航到视觉跟随的自动切换。
 
-## 目录结构
+| ROS 2 包 | 代码入口 |
+| --- | --- |
+| [car_base](src/car_base) | [串口分帧、曲率限幅、轮式里程计与 TF](src/car_base/src/car_base_node.cpp) |
+| [car_slam](src/car_slam) | [LD14 驱动封装](src/car_slam/src/lidar_node.cpp) · [建图](src/car_slam/launch/slam.launch.py) · [定位](src/car_slam/launch/localization.launch.py) · [导航](src/car_slam/launch/navigation.launch.py) |
+| [car_vision](src/car_vision) | [Target.msg](src/car_vision/msg/Target.msg) · [跟随控制](src/car_vision/src/vision_follow_node.cpp) · [启动配置](src/car_vision/launch/follow.launch.py) |
+| [car_teleop](src/car_teleop) | [手柄](src/car_teleop/src/joy_teleop_node.cpp) · [键盘](src/car_teleop/src/keyboard_teleop_node.cpp) |
 
-```
-smart_car_ws/
-├── src/
-│   ├── car_base/
-│   │   ├── src/car_base_node.cpp        # 串口 + 轮式里程计 + /odom + TF
-│   │   └── src/template_cpp_node.cpp    # 模板（可忽略）
-│   ├── car_teleop/
-│   │   ├── src/keyboard_teleop_node.cpp # 键盘遥控
-│   │   ├── src/joy_teleop_node.cpp      # 手柄遥控
-│   │   └── launch/teleop.launch.py      # 一键启动遥控 + 底盘
-│   ├── car_slam/
-│   │   ├── src/lidar_node.cpp           # LD14 驱动，发布 /scan + 静态 TF
-│   │   ├── launch/localization.launch.py# 已知地图定位一键启动
-│   │   ├── config/slam.yaml             # slam_toolbox 建图参数
-│   │   ├── config/amcl.yaml             # AMCL 定位参数
-│   │   ├── config/map_server.yaml       # map_server 参数
-│   │   ├── map/                         # 已保存的栅格地图
-│   │   ├── rviz/                        # RViz 配置（slam / localization）
-│   │   └── vendor/ldlidar_sl_sdk/       # LD14 官方 SDK（已收编进本仓库）
-│   └── car_vision/
-│       ├── msg/Target.msg               # 自定义目标检测消息
-│       ├── src/vision_follow_node.cpp   # 视觉跟随控制
-│       └── launch/follow.launch.py      # 检测 + 跟随 + 底盘一键启动
-└── README.md
-```
+## 如何复现
 
----
+[运行指南](docs/run.md) 提供编译、模拟目标输入、串口联调和实车启动步骤。仅用 ROS 2 Humble 就能测试视觉控制器如何响应目标出现和丢失，无需相机、GPU 或底盘。
 
-## 依赖安装
-
-```bash
-# 遥控手柄
-sudo apt install ros-humble-joy xterm
-
-# SLAM 建图
-sudo apt install ros-humble-slam-toolbox
-
-# 已知地图定位（map_server / AMCL / lifecycle_manager）
-sudo apt install ros-humble-navigation2
-```
-
-> `car_slam/vendor/ldlidar_sl_sdk` 是 LD14 官方 SDK 源码，已直接收编进本仓库（不是 submodule），clone 后可直接编译，无需额外下载。
-
----
-
-## 编译
-
-```bash
-cd ~/smart_car_ws
-source /opt/ros/humble/setup.bash
-colcon build --symlink-install
-source install/setup.bash
-```
-
----
-
-## 运行
-
-### 1. 遥控（手柄 / 键盘）
-
-```bash
-# 手柄（默认）
-ros2 launch car_teleop teleop.launch.py
-
-# 键盘
-ros2 launch car_teleop teleop.launch.py control_mode:=keyboard
-
-# 指定底盘串口
-ros2 launch car_teleop teleop.launch.py serial_port:=/dev/ttyUSB0
-```
-
-- 手柄：左摇杆上下 = 前进/后退，右摇杆左右 = 转向；按住使能键才动。
-- 键盘：`W/S` 调速，`A/D` 调转角，`R` 回正，`空格/X` 停车，`Q`/`Ctrl+C` 停车退出（需图形环境，会在 xterm 独立窗口运行）。
-
-### 2. 只跑雷达，在 RViz 看 `/scan`
-
-```bash
-# 终端1：底盘（提供 odom + TF）
-ros2 run car_base car_base_node --ros-args -p serial_port:=/dev/ttyUSB0
-
-# 终端2：雷达
-ros2 run car_slam lidar_node --ros-args -p serial_port:=/dev/ttyTHS1
-
-# 终端3：RViz，Fixed Frame 选 odom，添加 LaserScan
-rviz2
-```
-
-### 3. SLAM 建图
-
-```bash
-# 终端1：底盘
-ros2 run car_base car_base_node --ros-args -p serial_port:=/dev/ttyUSB0
-
-# 终端2：雷达
-ros2 run car_slam lidar_node --ros-args -p serial_port:=/dev/ttyTHS1
-
-# 终端3：slam_toolbox 建图（参数在 car_slam/config/slam.yaml）
-ros2 run slam_toolbox async_slam_toolbox_node \
-  --ros-args --params-file $(ros2 pkg prefix car_slam)/share/car_slam/config/slam.yaml
-
-# 终端4：RViz（可用 car_slam/rviz/slam.rviz）
-rviz2 -d $(ros2 pkg prefix car_slam)/share/car_slam/rviz/slam.rviz
-
-# 遥控小车走一圈后，保存地图
-ros2 run nav2_map_server map_saver_cli -f ~/map
-```
-
-### 4. 已知地图定位（AMCL）
-
-```bash
-ros2 launch car_slam localization.launch.py
-
-# 换地图 / 换串口 / 底盘已在别处启动
-ros2 launch car_slam localization.launch.py map:=/绝对路径/map.yaml
-ros2 launch car_slam localization.launch.py lidar_port:=/dev/ttyTHS1 serial_port:=/dev/stm32
-ros2 launch car_slam localization.launch.py launch_base:=false
-```
-
-启动后在 RViz 里用 **「2D Pose Estimate」** 给机器人一个初始位姿，AMCL 即开始收敛。
-
-### 5. 视觉跟随
-
-```bash
-ros2 launch car_vision follow.launch.py
-```
-
-> ⚠️ 注意：`car_vision/launch/follow.launch.py` 里的检测脚本路径和 venv 是**机器相关的绝对路径**（`/home/longrunfan/car_vision/...`），换机器前需按实际情况修改。
-
----
-
-## 话题一览
-
-| 话题 | 类型 | 方向（相对节点）| 说明 |
-|------|------|----------------|------|
-| `/cmd_vel` | `geometry_msgs/msg/Twist` | car_base 订阅 | 速度指令 |
-| `/odom` | `nav_msgs/msg/Odometry` | car_base 发布 | 里程计 |
-| `/scan` | `sensor_msgs/msg/LaserScan` | lidar_node 发布 | 激光扫描 |
-| `/car/velocity` | `geometry_msgs/msg/TwistStamped` | car_base 发布 | 实测速度 |
-| `/car/left_wheel_speed` | `std_msgs/msg/Float64` | car_base 发布 | 左轮速 |
-| `/car/right_wheel_speed` | `std_msgs/msg/Float64` | car_base 发布 | 右轮速 |
-| `/car/steering_angle` | `std_msgs/msg/Float64` | car_base 发布 | 转向角 |
-| `/car/distance` | `std_msgs/msg/Float64` | car_base 发布 | 累计路程 |
-| `/joy` | `sensor_msgs/msg/Joy` | joy_node 发布 | 手柄原始数据 |
-| `/vision/target` | `car_vision/msg/Target` | 检测脚本发布 | 目标检测结果 |
-| `/map` | `nav_msgs/msg/OccupancyGrid` | map_server / slam_toolbox 发布 | 栅格地图 |
-
-TF：`map → odom → base_link → laser_frame`（其中 `map→odom` 由 AMCL 或 slam_toolbox 发布）。
-
----
-
-## 关键参数说明
-
-### `car_base_node`
-- `serial_port`：底盘串口，默认 `/dev/ttyUSB0`，建议用 udev 固定成 `/dev/stm32`。
-
-### `lidar_node`
-- `serial_port`：雷达串口，默认 `/dev/ttyTHS1`。
-- `frame_id`：雷达坐标系名，默认 `laser_frame`。
-- `bins`：一圈角度分格数，默认 360。
-- `range_min` / `range_max`：有效距离范围（米），默认 0.05 / 8.0。
-- `angle_offset_deg`：雷达安装角偏移（度）。
-
-### `vision_follow_node`
-- `target_depth`：期望跟随距离（米）。
-- `kp_linear` / `ki_linear` / `kd_linear`：深度 PID。
-- `kp_angular` / `ki_angular` / `kd_angular`：横向偏移 PID。
-- `max_speed` / `max_angular`：线速度 / 角速度上限。
-- `target_timeout`：目标丢失多久停车（秒）。
-
----
-
-## 注意事项 / 踩坑
-
-- **串口权限**：雷达和底盘串口需要当前用户在 `dialout` 组，否则 `lidar_node` / `car_base_node` 启动会因无法访问设备而报错。
-- **雷达型号**：`lidar_node` 目前按 **LD14** 初始化（`LDType::LD_14`），不要直接拿去启动 LD14P。
-- **`use_sim_time`**：实物车务必保持 `false`（`lidar_node` 会在 `use_sim_time=true` 时直接报错退出）。
-- **TF 链必须完整**：RViz / SLAM 需要 `map → odom → base_link → laser_frame` 全通，缺任何一段都会出现 "No transform" 或点云对不齐。
-- **`laser_frame` 目前与 `base_link` 重合**：雷达实际安装位置确定后，需在 `lidar_node` 里修改 `base_link → laser_frame` 静态变换的偏移量。
-- **里程计是轮式推算**：`car_base_node` 的 `odom` 会随打滑漂移，建图/定位时靠 scan matching（slam_toolbox / AMCL）校正。
-- **`.gitignore`**：`build/`、`install/`、`log/`、`*.pgm`、`*.yaml` 已忽略；`car_slam/map/` 里保存的地图是**已跟踪文件**（定位默认用到）。
-
----
-
-## License
-
-MIT（各包内 LICENSE 以 package.xml 为准）。
+本仓库包含 ROS 2 工作区、[LDROBOT SDK](src/car_slam/vendor/ldlidar_sl_sdk)、行为树和实车演示。完整实车运行还需要板端的导航参数、地图元数据、检测与深度脚本，以及 STM32 固件。具体文件见[运行清单](docs/run.md#实车文件清单)。
