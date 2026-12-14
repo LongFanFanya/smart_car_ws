@@ -18,14 +18,14 @@ ros2 interface show car_vision/msg/Target
 
 以下三个终端都从工作区根目录开始。演示将订阅和发布话题分别重映射到 `/demo/target` 和 `/demo/cmd_vel`，避免影响真实底盘。
 
-**终端 A**　明确设置 1 m 的跟随距离，与项目的 [follow.launch.py](../src/car_vision/launch/follow.launch.py) 一致。直接运行节点而不传参数时默认值为 0.2 m。
+**终端 A**　使用与项目 [follow.launch.py](../src/car_vision/launch/follow.launch.py) 一致的 0.5 m 目标距离。这里显式设置底盘轴距 0.144 m。
 
 ```bash
 source /opt/ros/humble/setup.bash
 source install/setup.bash
 ros2 run car_vision vision_follow_node --ros-args \
   -r /vision/target:=/demo/target -r /cmd_vel:=/demo/cmd_vel \
-  -p target_depth:=1.0 -p target_timeout:=0.5
+  -p wheelbase:=0.144 -p target_depth:=0.5 -p target_timeout:=0.5
 ```
 
 **终端 B**　观察计算出的线速度和角速度。
@@ -45,7 +45,7 @@ ros2 topic pub -r 10 /demo/target car_vision/msg/Target \
   '{found: true, confidence: 0.9, center_x: 384.0, center_y: 240.0, offset_x: 0.2, width: 60.0, height: 140.0, depth: 1.6}'
 ```
 
-预期终端 B 先显示零速，收到目标后 `linear.x` 逐步增大，`angular.z` 出现转向修正。停止发布超过 0.5 s 后，两个输出逐渐回到零。超时阈值标记开始减速的时刻，完全停下还需要时间。将 `offset_x` 改为负值并重新启动实验，可比较角速度符号。
+预期终端 B 先显示零速，收到目标后 `linear.x` 逐步增大，`angular.z` 出现转向修正。停止发布后，从最后一条有效观测起超过 0.5 s，控制器会在下一控制周期直接输出零速。若仍在接收消息，但目标变为 `found: false`，则先按减速度限制制动。将 `offset_x` 改为负值并重新启动实验，可比较角速度符号。
 
 ## 完整工作区
 
@@ -68,16 +68,23 @@ ros2 pkg executables car_slam
 
 ## 实车文件清单
 
-仓库中的启动脚本按下表查找资源。当前公开版本缺少以下板端文件。完成编译后，可先独立运行底盘、遥控、雷达和上面的视觉控制演示。
+底盘固件和导航参数已经随仓库提供。Jetson 上编译 ROS 2 包，STM32 工程用 Keil 单独构建。
 
-| 运行目标 | 需要提供的文件 |
+| 运行目标 | 仓库入口和部署检查 |
 | --- | --- |
+| [底盘固件](../firmware/README.md) | [Keil 工程](../firmware/smart_vehicle/MDK-ARM/smart_vehicle.uvprojx)，STM32F103RC，UART4 连接 Jetson，LD14 单独连接 Jetson |
 | [建图](../src/car_slam/launch/slam.launch.py) | `src/car_slam/config/slam.yaml` |
 | [定位](../src/car_slam/launch/localization.launch.py) | `config/amcl.yaml`、`config/map_server.yaml`，以及地图 YAML 和指向的图像。这里的 config 位于 `src/car_slam/` |
-| [导航](../src/car_slam/launch/navigation.launch.py) | 定位所需资源及 `src/car_slam/config/nav2_params.yaml`。在 BT Navigator 中选择安装后的 [阿克曼行为树](../src/car_slam/config/navigate_to_pose_ackermann.xml)，规划器和控制器 ID 分别对应 `GridBased` 和 `FollowPath` |
+| [导航](../src/car_slam/launch/navigation.launch.py) | 定位所需资源及 `src/car_slam/config/nav2_params.yaml`。检查 `default_nav_to_pose_bt_xml` 指向安装后的 [阿克曼行为树](../src/car_slam/config/navigate_to_pose_ackermann.xml)，原值含板端绝对路径 |
 | [相机跟随](../src/car_vision/launch/follow.launch.py) | 外部 `follow_target.py`、检测与深度模型、匹配的 Python 环境。启动文件当前指向 `~/car_vision/.venv_depth26` 和 `~/car_vision/scripts` 对应的板端绝对路径，移植时修改文件顶部常量及设备参数 |
 
-[地图目录](../src/car_slam/map) 中的 PNG 用于查看或编辑。重新部署需保留正确的分辨率、原点和占用阈值，或自行建图保存 YAML 与图像。补充参数文件后重新构建 `car_slam` 并加载工作区。
+默认[地图 YAML](../src/car_slam/map/map_1796660080.yaml) 引用同目录的 `map_1796660080_副本.png`。换场地请重新建图。若工作区路径改变，可用下面的命令查看本机行为树文件位置，更新 [nav2_params.yaml](../src/car_slam/config/nav2_params.yaml) 后重新构建并加载工作区。
+
+```bash
+echo "$(ros2 pkg prefix --share car_slam)/config/navigate_to_pose_ackermann.xml"
+```
+
+**视觉实车参数**　当前 [控制器](../src/car_vision/src/vision_follow_node.cpp) 的轴距默认值为 0.25 m，[启动文件](../src/car_vision/launch/follow.launch.py) 未覆盖此项。使用本车时在 `vision_follow` 节点的参数字典中加入 `'wheelbase': 0.144,`，并按相机标定核对 `camera_hfov_deg` 和 `camera_forward_offset`。
 
 ## 实车启动顺序
 
@@ -106,7 +113,7 @@ ros2 launch car_teleop teleop.launch.py control_mode:=joy launch_base:=false
 ros2 launch car_teleop teleop.launch.py control_mode:=keyboard launch_base:=true serial_port:=/dev/ttyUSB0
 ```
 
-**建图**　补齐参数后，先关闭独立启动的底盘与雷达，再由建图启动文件统一管理。遥控只发布速度。完成后保存地图。
+**建图**　先关闭独立启动的底盘与雷达，再由建图启动文件统一管理。遥控只发布速度。完成后保存地图。
 
 ```bash
 # 终端 A
@@ -133,7 +140,7 @@ ros2 launch car_slam navigation.launch.py map:="$HOME/map.yaml" serial_port:=/de
 | `/cmd_vel` | `geometry_msgs/msg/Twist` | 用 `ros2 topic info /cmd_vel -v` 确认当前控制来源 |
 | `/odom` | `nav_msgs/msg/Odometry` | 根据反馈速度推算的位姿，检查是否有多个发布者 |
 | `/car/velocity` | `geometry_msgs/msg/TwistStamped` | 对比实际反馈和速度指令 |
-| `/car/left_wheel_speed`、`/car/right_wheel_speed`、`/car/steering_angle`、`/car/distance` | `std_msgs/msg/Float64` | 左右轮速、转向角、累计路程 |
+| `/car/left_wheel_speed`、`/car/right_wheel_speed`、`/car/steering_angle`、`/car/distance` | `std_msgs/msg/Float64` | 左右轮速、右前轮指令角（ROS 左正）、累计路程 |
 | `/scan`、`/map` | `sensor_msgs/msg/LaserScan`、`nav_msgs/msg/OccupancyGrid` | 检查障碍物与地图是否对齐 |
 | `/vision/target` | `car_vision/msg/Target` | 目标有效性、偏移、框和深度估计 |
 | `/joy` | `sensor_msgs/msg/Joy` | 手柄轴与按钮映射 |

@@ -9,3 +9,15 @@ __pycache__/
 build/
 install/
 log/
+
+# STM32CubeMX / Keil MDK output and per-user settings
+firmware/smart_vehicle/.mxproject
+firmware/smart_vehicle/MDK-ARM/smart_vehicle/
+firmware/smart_vehicle/MDK-ARM/DebugConfig/
+firmware/smart_vehicle/MDK-ARM/*.uvguix.*
+firmware/smart_vehicle/MDK-ARM/*.uvoptx
+firmware/smart_vehicle/MDK-ARM/*.lst
+firmware/smart_vehicle/MDK-ARM/*.bak
+firmware/**/*.exe
+firmware/**/FlyMcuConfig.ini
+firmware/**/ProgramLogs.txt

@@ -1,0 +1,2 @@
+firmware/smart_vehicle/Drivers/** linguist-vendored
+firmware/smart_vehicle/MDK-ARM/startup_stm32f103xe.s linguist-vendored
