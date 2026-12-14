@@ -28,13 +28,21 @@ def generate_launch_description():
         name='vision_follow_node',
         output='screen',
         parameters=[{
-            'target_depth': 1.0,
-            'depth_deadband': 0.05,
-            'max_speed': 0.28,
-            'kp_linear': 0.2,
-            'kp_angular': 0.5,      # 方向反了就改成 -0.5
-            'max_angular': 0.6,
-            'filter_alpha': 0.3,
+            'target_depth': 0.5,         # 保持的距离（米）
+            'depth_deadband': 0.05,      # 距离死区：±0.05m 内不动作
+            'angular_deadband': 0.08,    # 偏移死区：±0.08 内不转（抑制摇头）
+            'max_speed': 0.5,
+            'max_acceleration': 0.3,     # 加速更快逼近目标
+            # 电机（深度误差 -> 线速度）增量式 PID
+            'kp_linear': 0.5,
+            'ki_linear': 0.08,
+            'kd_linear': 0.01,
+            # 舵机：比例 + 边缘反打，曲率 = kp_angular*offset + kp_edge*offset/(1-|offset|)
+            'kp_angular': 0.8,           # 基础转向增益
+            'kp_edge': 0.3,              # 边缘反打强度，越大越早把目标拽回来
+            'max_curvature': 0.8,        # 最大转向曲率 1/m（底盘上限约 1.94）
+            'min_speed_ratio': 0.3,      # 目标偏到画面边缘时保留的最低速度比例（用于蠕行转向）
+            'filter_alpha': 0.4,         # 低通系数，越小越平滑、响应越慢
             'target_timeout': 0.5,
         }],
     )

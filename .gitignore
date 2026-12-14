@@ -1,6 +1,11 @@
+# macOS
 .DS_Store
-/build/
-/install/
-/log/
+
+# Python
 __pycache__/
 *.py[cod]
+
+# ROS2 / colcon build artifacts
+build/
+install/
+log/

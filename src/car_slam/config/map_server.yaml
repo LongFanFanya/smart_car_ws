@@ -1,0 +1,9 @@
+# map_server：把已保存的栅格地图加载为 /map 话题 + map 坐标系。
+# yaml_filename 是 map.yaml 的绝对路径，由 localization.launch.py 注入，
+# 这里不写死，方便换地图。
+
+map_server:
+  ros__parameters:
+    use_sim_time: false
+    topic_name: map
+    frame_id: map

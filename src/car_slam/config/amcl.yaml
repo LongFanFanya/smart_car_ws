@@ -1,0 +1,75 @@
+# AMCL（自适应蒙特卡洛定位）——已知地图中的全局定位。
+#
+# 职责：拿到「里程计 odom→base_link」和「激光 /scan」，
+#       估计并发布 map→odom 这一段修正量。
+#       也就是 TF 链：
+#           map ──(AMCL 发布)──> odom ──(car_base)──> base_link
+#
+# 注意：AMCL 只做定位，不建图、不规划路径、不避障、不控制。
+
+amcl:
+  ros__parameters:
+    use_sim_time: false
+
+    # ---- 里程计噪声模型 alpha1~alpha5 ----
+    # 数值越大表示越不信任里程计、粒子扩散越快。
+    # 先给标准默认值，跑起来后如果收敛慢或发散再调。
+    alpha1: 0.2   # 随旋转速度产生的旋转噪声
+    alpha2: 0.2   # 随平移速度产生的旋转噪声
+    alpha3: 0.2   # 随平移速度产生的平移噪声
+    alpha4: 0.2   # 随旋转速度产生的平移噪声
+    alpha5: 0.2   # 静止时的旋转噪声（如原地打滑）
+
+    # ---- 坐标系 ----
+    base_frame_id: "base_link"
+    odom_frame_id: "odom"
+    global_frame_id: "map"
+
+    # ---- 运动模型 ----
+    # 阿克曼小车定位阶段用差速（独轮车）模型近似即可，
+    # 与 car_base 发布的 odom（vx + angular.z）一致。
+    robot_model_type: "nav2_amcl::DifferentialMotionModel"
+
+    # ---- 激光 ----
+    scan_topic: scan
+    laser_model_type: "likelihood_field"
+    laser_max_range: 8.0      # LD14 最大量程
+    laser_min_range: -1.0     # -1 表示不设下限
+    max_beams: 60             # 每帧参与匹配的光束数（360° 雷达抽样 60 束够用）
+    laser_max_beams: 60
+    z_hit: 0.5
+    z_short: 0.05
+    z_max: 0.05
+    z_rand: 0.5
+    sigma_hit: 0.2
+    lambda_short: 0.1
+    laser_likelihood_max_dist: 2.0
+
+    # ---- 粒子滤波 ----
+    min_particles: 500
+    max_particles: 2000
+    pf_err: 0.05
+    pf_z: 0.99
+    resample_interval: 1
+    recovery_alpha_slow: 0.0
+    recovery_alpha_fast: 0.0
+
+    # ---- 更新阈值 ----
+    # 移动/转动超过多少才更新一次粒子滤波，避免原地高频更新。
+    update_min_d: 0.25   # 米
+    update_min_a: 0.2    # 弧度
+
+    # ---- 初始位姿 ----
+    # false：启动后由你在 RViz 里用 "2D Pose Estimate" 给初值（推荐）。
+    # true ：用下面固定的 initial_pose（只在已知起点时用）。
+    set_initial_pose: false
+    initial_pose:
+      x: 0.0
+      y: 0.0
+      z: 0.0
+      yaw: 0.0
+
+    # ---- 其它 ----
+    tf_broadcast: true
+    transform_tolerance: 1.0
+    save_pose_rate: 0.5

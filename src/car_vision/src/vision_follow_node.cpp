@@ -1,299 +1,342 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <deque>
 #include <memory>
+#include <stdexcept>
+#include <vector>
 
 #include "rclcpp/rclcpp.hpp"
-
 #include "car_vision/msg/target.hpp"
 #include "geometry_msgs/msg/twist.hpp"
 
-using namespace std::chrono_literals;
+// ROS 2 Humble, C++17.
+// Input: /vision/target; msg.depth must already be calibrated in metres.
+// Output: /cmd_vel; rear-axle-centre forward speed and body yaw rate.
+// Camera assumption: fixed, forward-facing, approximately level, unmirrored.
+// wheelbase=0.25 m and camera_hfov_deg=60 are EXAMPLES. Set measured values.
 
-// ============================================================
-// 视觉跟随节点（深度版）
-//
-// 输入：/vision/target（car_vision::msg::Target，含 depth 实测米）
-// 输出：/cmd_vel（geometry_msgs::msg::Twist）
-//
-// 控制策略：
-//   - found == false：平滑减速停车（非急停）
-//   - 线速度：根据目标中心实测深度 depth 做 PID 控制，
-//     depth 越大（目标越远）速度越快，越近越慢直至停车
-//   - 角速度：根据归一化偏移 offset_x 做 PID 控制
-//   - depth / offset_x 先经过一阶低通滤波，抑制抖动
-//   - depth 与 offset_x 均设死区；输出经非对称 slew-rate 限幅，
-//     加速慢、减速快，消除起步蹿与停车急停
-// ============================================================
+// BEGIN CONTROL CORE
+namespace vision_follow
+{
+constexpr double kPi = 3.14159265358979323846;
+
+struct Parameters
+{
+  double target_depth{0.5};
+  double depth_deadband{0.05};
+  double resume_margin{0.10};
+  double angular_deadband{0.03};
+  double kp_linear{0.5};
+  double max_speed{0.5};
+  double max_acceleration{0.3};
+  double max_deceleration{0.50};
+  double wheelbase{0.25};
+  double camera_hfov_deg{60.0};
+  double camera_forward_offset{0.0};
+  double min_lookahead{0.40};
+  double max_curvature{0.80};
+  double max_steer_deg{12.0};
+  double max_steer_rate_deg_s{20.0};
+  double max_angular_speed{0.32};
+  double target_timeout{0.50};
+  double depth_filter_tau{0.12};
+  double offset_filter_tau{0.04};
+  int median_window{3};
+
+  void validate() const
+  {
+    const double positive[] = {
+      target_depth, resume_margin, kp_linear, max_speed,
+      max_acceleration, max_deceleration, wheelbase, min_lookahead,
+      max_curvature, max_steer_deg, max_steer_rate_deg_s,
+      max_angular_speed, target_timeout};
+    for (double value : positive) {
+      if (!std::isfinite(value) || value <= 0.0) {
+        throw std::invalid_argument("Positive controller parameters must be finite and > 0");
+      }
+    }
+    if (!std::isfinite(depth_deadband) || depth_deadband < 0.0 ||
+      !std::isfinite(angular_deadband) || angular_deadband < 0.0 ||
+      angular_deadband >= 1.0 ||
+      !std::isfinite(depth_filter_tau) || depth_filter_tau < 0.0 ||
+      !std::isfinite(offset_filter_tau) || offset_filter_tau < 0.0 ||
+      !std::isfinite(camera_forward_offset) || camera_forward_offset < 0.0 ||
+      !std::isfinite(camera_hfov_deg) || camera_hfov_deg <= 1.0 ||
+      camera_hfov_deg >= 179.0 || max_steer_deg >= 60.0 ||
+      median_window < 1 || median_window > 9 || median_window % 2 == 0)
+    {
+      throw std::invalid_argument("Invalid geometry, filter, deadband or median_window parameter");
+    }
+  }
+};
+
+struct Command
+{
+  double speed{0.0};
+  double yaw_rate{0.0};
+  double steer_rad{0.0};
+  const char * state{"WAITING"};
+};
+
+double move_towards(double value, double goal, double max_step)
+{
+  return value + std::clamp(goal - value, -max_step, max_step);
+}
+
+double median(const std::deque<double> & history)
+{
+  std::vector<double> sorted(history.begin(), history.end());
+  std::sort(sorted.begin(), sorted.end());
+  const auto middle = sorted.size() / 2;
+  if (sorted.size() % 2 == 0) {
+    return (sorted[middle - 1] + sorted[middle]) * 0.5;
+  }
+  return sorted[middle];
+}
+
+class Controller
+{
+public:
+  explicit Controller(const Parameters & parameters) : p_(parameters)
+  {
+    p_.validate();
+    steer_limit_ = std::min(
+      p_.max_steer_deg * kPi / 180.0,
+      std::atan(p_.wheelbase * p_.max_curvature));
+    steer_rate_ = p_.max_steer_rate_deg_s * kPi / 180.0;
+    half_fov_tan_ = std::tan(p_.camera_hfov_deg * kPi / 360.0);
+  }
+
+  void observe(bool found, double depth, double offset, double now)
+  {
+    // Reject invalid data before it can enter any filter.
+    current_valid_ = found && std::isfinite(depth) && depth > 0.0 &&
+      std::isfinite(offset) && std::abs(offset) <= 1.05;
+    if (!current_valid_) {
+      return;
+    }
+
+    offset = std::clamp(offset, -1.0, 1.0);
+    const double sample_dt = filter_ready_ ? now - last_valid_time_ : 0.0;
+    if (!filter_ready_ || sample_dt > p_.target_timeout) {
+      depth_history_.clear();
+      filtered_depth_ = depth;
+      filtered_offset_ = offset;
+      speed_ = 0.0;
+      steer_ = 0.0;
+      holding_ = true;
+      filter_ready_ = true;
+    }
+
+    depth_history_.push_back(depth);
+    if (depth_history_.size() > static_cast<std::size_t>(p_.median_window)) {
+      depth_history_.pop_front();
+    }
+
+    // Update once per new measurement, using its actual reception interval.
+    // Keep lateral filtering short: steering needs fresh information.
+    filtered_depth_ = low_pass(
+      filtered_depth_, median(depth_history_), sample_dt, p_.depth_filter_tau);
+    filtered_offset_ = low_pass(
+      filtered_offset_, offset, sample_dt, p_.offset_filter_tau);
+
+    last_valid_time_ = now;
+    have_valid_sample_ = true;
+  }
+
+  Command step(double now)
+  {
+    const double dt = have_tick_ ? std::clamp(now - last_tick_time_, 0.0, 0.10) : 0.05;
+    have_tick_ = true;
+    last_tick_time_ = now;
+
+    if (!have_valid_sample_ || now - last_valid_time_ > p_.target_timeout) {
+      speed_ = 0.0;
+      steer_ = 0.0;
+      holding_ = true;
+      filter_ready_ = false;
+      return command(have_valid_sample_ ? "STALE" : "WAITING");
+    }
+
+    if (!current_valid_) {
+      // Brake on an explicit lost/invalid observation. Never accelerate on stale features.
+      // Hold the current bounded turn while decelerating, then clear it at zero speed.
+      speed_ = move_towards(speed_, 0.0, p_.max_deceleration * dt);
+      if (speed_ == 0.0) {
+        steer_ = 0.0;
+      }
+      return command("LOST_BRAKING");
+    }
+
+    const double stop_depth = p_.target_depth + p_.depth_deadband;
+    if (holding_) {
+      if (filtered_depth_ > stop_depth + p_.resume_margin) {
+        holding_ = false;
+      }
+    } else if (filtered_depth_ <= stop_depth) {
+      holding_ = true;
+    }
+
+    if (holding_) {
+      // Entering the stop band always produces zero forward speed.
+      speed_ = 0.0;
+      steer_ = 0.0;
+      return command("HOLD");
+    }
+
+    double offset = filtered_offset_;
+    if (std::abs(offset) < p_.angular_deadband) {
+      offset = 0.0;
+    }
+
+    // Approximate target ground-plane coordinates in the rear-axle frame.
+    // Camera optical x points right; vehicle y points left.
+    const double x = filtered_depth_ + p_.camera_forward_offset;
+    const double y = -filtered_depth_ * offset * half_fov_tan_;
+    const double lookahead_squared = std::max(
+      x * x + y * y, p_.min_lookahead * p_.min_lookahead);
+
+    // Pure-pursuit curvature to the observed target point.
+    const double requested_curvature = 2.0 * y / lookahead_squared;
+    const double requested_steer = std::clamp(
+      std::atan(p_.wheelbase * requested_curvature), -steer_limit_, steer_limit_);
+    steer_ = move_towards(steer_, requested_steer, steer_rate_ * dt);
+
+    const double remaining = std::max(0.0, filtered_depth_ - stop_depth);
+    const double alignment_scale = 1.0 / (1.0 + 1.5 * std::abs(offset));
+    // P uses error to target_depth; the stop band terminates approach in finite time.
+    const double distance_error = std::max(0.0, filtered_depth_ - p_.target_depth);
+    const double desired_speed = std::min(p_.max_speed, p_.kp_linear * distance_error) *
+      alignment_scale;
+    const double acceleration = desired_speed >= speed_ ?
+      p_.max_acceleration : p_.max_deceleration;
+    speed_ = move_towards(speed_, desired_speed, acceleration * dt);
+
+    // Limit speed by remaining distance and by the yaw-rate ceiling.
+    // Keep omega/v consistent with the rate-limited steering angle.
+    speed_ = std::min(speed_, std::sqrt(2.0 * p_.max_deceleration * remaining));
+    const double curvature = std::tan(steer_) / p_.wheelbase;
+    if (std::abs(curvature) > 1e-9) {
+      speed_ = std::min(speed_, p_.max_angular_speed / std::abs(curvature));
+    }
+
+    return command("FOLLOW");
+  }
+
+  double depth() const { return filtered_depth_; }
+  double offset() const { return filtered_offset_; }
+  double steer_limit() const { return steer_limit_; }
+
+private:
+  static double low_pass(double previous, double value, double dt, double tau)
+  {
+    const double alpha = tau == 0.0 ? 1.0 : -std::expm1(-std::max(0.0, dt) / tau);
+    return previous + alpha * (value - previous);
+  }
+
+  Command command(const char * state) const
+  {
+    return {speed_, speed_ * std::tan(steer_) / p_.wheelbase, steer_, state};
+  }
+
+  Parameters p_;
+  double steer_limit_{0.0};
+  double steer_rate_{0.0};
+  double half_fov_tan_{0.0};
+  std::deque<double> depth_history_;
+  double filtered_depth_{0.0};
+  double filtered_offset_{0.0};
+  double last_valid_time_{0.0};
+  double last_tick_time_{0.0};
+  double speed_{0.0};
+  double steer_{0.0};
+  bool have_valid_sample_{false};
+  bool current_valid_{false};
+  bool filter_ready_{false};
+  bool have_tick_{false};
+  bool holding_{true};
+};
+}  // namespace vision_follow
+// END CONTROL CORE
 
 class VisionFollowNode : public rclcpp::Node
 {
 public:
-  VisionFollowNode()
-  : Node("vision_follow_node")
+  VisionFollowNode() : Node("vision_follow_node")
   {
-    target_depth_ = declare_parameter<double>("target_depth", 0.2);
-    depth_deadband_ = declare_parameter<double>("depth_deadband", 0.05);
-    angular_deadband_ = declare_parameter<double>("angular_deadband", 0.05);
-    max_speed_ = declare_parameter<double>("max_speed", 0.28);
-    max_linear_accel_ = declare_parameter<double>("max_linear_accel", 0.15);
-    max_linear_decel_ = declare_parameter<double>("max_linear_decel", 0.5);
-    kp_linear_ = declare_parameter<double>("kp_linear", 0.2);
-    ki_linear_ = declare_parameter<double>("ki_linear", 0.05);
-    kd_linear_ = declare_parameter<double>("kd_linear", 0.1);
-    kp_angular_ = declare_parameter<double>("kp_angular", 0.5);
-    ki_angular_ = declare_parameter<double>("ki_angular", 0.02);
-    kd_angular_ = declare_parameter<double>("kd_angular", 0.05);
-    max_angular_ = declare_parameter<double>("max_angular", 0.6);
-    max_angular_accel_ = declare_parameter<double>("max_angular_accel", 1.2);
-    max_angular_decel_ = declare_parameter<double>("max_angular_decel", 2.5);
-    target_timeout_ = declare_parameter<double>("target_timeout", 0.5);
-    filter_alpha_ = declare_parameter<double>("filter_alpha", 0.3);
+    vision_follow::Parameters p;
+    p.target_depth = declare_parameter<double>("target_depth", p.target_depth);
+    p.depth_deadband = declare_parameter<double>("depth_deadband", p.depth_deadband);
+    p.resume_margin = declare_parameter<double>("resume_margin", p.resume_margin);
+    p.angular_deadband = declare_parameter<double>("angular_deadband", p.angular_deadband);
+    p.kp_linear = declare_parameter<double>("kp_linear", p.kp_linear);
+    p.max_speed = declare_parameter<double>("max_speed", p.max_speed);
+    p.max_acceleration = declare_parameter<double>("max_acceleration", p.max_acceleration);
+    p.max_deceleration = declare_parameter<double>("max_deceleration", p.max_deceleration);
+    p.wheelbase = declare_parameter<double>("wheelbase", p.wheelbase);
+    p.camera_hfov_deg = declare_parameter<double>("camera_hfov_deg", p.camera_hfov_deg);
+    p.camera_forward_offset = declare_parameter<double>(
+      "camera_forward_offset", p.camera_forward_offset);
+    p.min_lookahead = declare_parameter<double>("min_lookahead", p.min_lookahead);
+    p.max_curvature = declare_parameter<double>("max_curvature", p.max_curvature);
+    p.max_steer_deg = declare_parameter<double>("max_steer_deg", p.max_steer_deg);
+    p.max_steer_rate_deg_s = declare_parameter<double>(
+      "max_steer_rate_deg_s", p.max_steer_rate_deg_s);
+    p.max_angular_speed = declare_parameter<double>("max_angular_speed", p.max_angular_speed);
+    p.target_timeout = declare_parameter<double>("target_timeout", p.target_timeout);
+    p.depth_filter_tau = declare_parameter<double>("depth_filter_tau", p.depth_filter_tau);
+    p.offset_filter_tau = declare_parameter<double>("offset_filter_tau", p.offset_filter_tau);
+    p.median_window = declare_parameter<int>("median_window", p.median_window);
 
-    publisher_ = create_publisher<geometry_msgs::msg::Twist>(
-      "/cmd_vel", rclcpp::QoS(1));
-
-    auto target_qos = rclcpp::SensorDataQoS();
-    target_qos.keep_last(1);
-
+    controller_ = std::make_unique<vision_follow::Controller>(p);
+    publisher_ = create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", rclcpp::QoS(1));
+    auto qos = rclcpp::SensorDataQoS();
+    qos.keep_last(1);
     subscription_ = create_subscription<car_vision::msg::Target>(
-      "/vision/target",
-      target_qos,
+      "/vision/target", qos,
       [this](car_vision::msg::Target::ConstSharedPtr msg) {
-        targetCallback(*msg);
+        controller_->observe(msg->found, msg->depth, msg->offset_x, now_seconds());
       });
-
-    timer_ = create_wall_timer(50ms, [this]() { timerCallback(); });
+    timer_ = create_wall_timer(std::chrono::milliseconds(50), [this]() { control_tick(); });
 
     RCLCPP_INFO(
       get_logger(),
-      "Vision follow ready: target_depth=%.2f m, "
-      "depth_deadband=%.2f m, angular_deadband=%.3f, "
-      "max_speed=%.3f m/s, accel=%.3f decel=%.3f m/s^2, "
-      "linear PID kp=%.3f ki=%.3f kd=%.3f, "
-      "angular PID kp=%.3f ki=%.3f kd=%.3f, "
-      "max_angular=%.3f rad/s, accel=%.3f decel=%.3f rad/s^2, "
-      "target_timeout=%.2f s, filter_alpha=%.2f",
-      target_depth_, depth_deadband_, angular_deadband_, max_speed_,
-      max_linear_accel_, max_linear_decel_,
-      kp_linear_, ki_linear_, kd_linear_,
-      kp_angular_, ki_angular_, kd_angular_,
-      max_angular_, max_angular_accel_, max_angular_decel_,
-      target_timeout_, filter_alpha_);
+      "Ready: stop<=%.2f m, resume>%.2f m, vmax=%.2f m/s; "
+      "wheelbase=%.3f m, HFOV=%.1f deg, camera_forward_offset=%.3f m; "
+      "effective steering limit=%.2f deg, steering rate<=%.1f deg/s; "
+      "depth must already be calibrated in metres",
+      p.target_depth + p.depth_deadband,
+      p.target_depth + p.depth_deadband + p.resume_margin,
+      p.max_speed, p.wheelbase, p.camera_hfov_deg, p.camera_forward_offset,
+      controller_->steer_limit() * 180.0 / vision_follow::kPi,
+      p.max_steer_rate_deg_s);
   }
 
 private:
-  void targetCallback(const car_vision::msg::Target & msg)
+  static double now_seconds()
   {
-    last_target_time_ = std::chrono::steady_clock::now();
-    have_target_ = true;
-    found_ = msg.found;
-    depth_valid_ = (msg.depth > 0.0);
-
-    if (!found_) {
-      // 目标丢失：复位积分/微分状态，速度由定时器平滑降到零。
-      // 滤波值保持不变，恢复目标时能平滑过渡而不是跳变。
-      integral_linear_ = 0.0;
-      integral_angular_ = 0.0;
-      prev_depth_valid_ = false;
-      prev_offset_valid_ = false;
-      return;
-    }
-
-    // ---------- 一阶低通滤波 ----------
-    // y = alpha * x + (1 - alpha) * y_prev，alpha 越小越平滑但滞后越大。
-    if (!filter_initialized_) {
-      filtered_depth_ = msg.depth;
-      filtered_offset_x_ = msg.offset_x;
-      filter_initialized_ = true;
-    } else {
-      // 深度无效时保持上一次滤波值，避免把无效值滤波进来。
-      if (depth_valid_) {
-        filtered_depth_ =
-          filter_alpha_ * msg.depth +
-          (1.0 - filter_alpha_) * filtered_depth_;
-      }
-
-      filtered_offset_x_ =
-        filter_alpha_ * msg.offset_x +
-        (1.0 - filter_alpha_) * filtered_offset_x_;
-    }
+    return std::chrono::duration<double>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
   }
 
-  void timerCallback()
+  void control_tick()
   {
-    geometry_msgs::msg::Twist command;
-
-    const auto now = std::chrono::steady_clock::now();
-
-    const double elapsed = std::chrono::duration<double>(
-      now - last_target_time_).count();
-
-    const bool timed_out = !have_target_ || elapsed > target_timeout_;
-
-    // 时间步长（用于 PID 积分/微分与输出限幅）。
-    double dt = 0.05;
-    if (last_control_time_ != std::chrono::steady_clock::time_point{}) {
-      dt = std::chrono::duration<double>(now - last_control_time_).count();
-      if (dt <= 0.0 || dt > 0.2) {
-        dt = 0.05;
-      }
-    }
-    last_control_time_ = now;
-
-    const bool following = !timed_out && found_;
-
-    // 目标速度：非跟随状态为 0（平滑停车）。
-    double target_vx = 0.0;
-    double target_wz = 0.0;
-
-    if (following) {
-      // ---------- 线速度：深度 PID ----------
-      if (depth_valid_) {
-        double depth_error = filtered_depth_ - target_depth_;
-
-        // 在标定值附近留死区，避免深度小幅抖动导致速度来回跳。
-        if (std::abs(depth_error) < depth_deadband_) {
-          depth_error = 0.0;
-        }
-
-        integral_linear_ += depth_error * dt;
-        if (ki_linear_ > 0.0) {
-          // 抗饱和：限制积分项，防止目标长时间无法到达时积分发散。
-          integral_linear_ = std::clamp(
-            integral_linear_, -max_speed_ / ki_linear_, max_speed_ / ki_linear_);
-        } else {
-          integral_linear_ = 0.0;
-        }
-
-        // 微分：目标深度为常量时，误差微分等价于深度微分。
-        double d_linear = 0.0;
-        if (prev_depth_valid_) {
-          d_linear = (depth_error - prev_depth_error_) / dt;
-        }
-        prev_depth_error_ = depth_error;
-        prev_depth_valid_ = true;
-
-        target_vx =
-          kp_linear_ * depth_error +
-          ki_linear_ * integral_linear_ +
-          kd_linear_ * d_linear;
-
-        // 只前进不后退：目标过近时直接停车。
-        target_vx = std::clamp(target_vx, 0.0, max_speed_);
-      } else {
-        integral_linear_ = 0.0;
-        prev_depth_valid_ = false;
-      }
-
-      // ---------- 角速度：偏移 PID ----------
-      // offset_x > 0 目标偏右。实测转向方向与初始约定相反，
-      // 故直接 wz = kp * offset_x；若个别车仍相反，把 kp_angular 传成负值即可。
-      double offset = filtered_offset_x_;
-
-      // 与线速度一样，偏移量也留死区，抑制检测框中心抖动造成的摇头。
-      if (std::abs(offset) < angular_deadband_) {
-        offset = 0.0;
-      }
-
-      integral_angular_ += offset * dt;
-      if (ki_angular_ > 0.0) {
-        integral_angular_ = std::clamp(
-          integral_angular_, -max_angular_ / ki_angular_, max_angular_ / ki_angular_);
-      } else {
-        integral_angular_ = 0.0;
-      }
-
-      double d_angular = 0.0;
-      if (prev_offset_valid_) {
-        d_angular = (offset - prev_offset_) / dt;
-      }
-      prev_offset_ = offset;
-      prev_offset_valid_ = true;
-
-      target_wz =
-        kp_angular_ * offset +
-        ki_angular_ * integral_angular_ +
-        kd_angular_ * d_angular;
-
-      target_wz = std::clamp(target_wz, -max_angular_, max_angular_);
-    } else {
-      // 目标丢失/超时：复位积分与微分状态，目标速度归零平滑停车。
-      integral_linear_ = 0.0;
-      integral_angular_ = 0.0;
-      prev_depth_valid_ = false;
-      prev_offset_valid_ = false;
-    }
-
-    // ---------- 输出限幅（非对称 slew rate）----------
-    // 加速用 accel（防起步蹿），减速用 decel（防停车急停）。
-    const double vx = (target_vx >= last_cmd_vx_)
-      ? std::min(target_vx, last_cmd_vx_ + max_linear_accel_ * dt)
-      : std::max(target_vx, last_cmd_vx_ - max_linear_decel_ * dt);
-
-    const double wz = (target_wz >= last_cmd_wz_)
-      ? std::min(target_wz, last_cmd_wz_ + max_angular_accel_ * dt)
-      : std::max(target_wz, last_cmd_wz_ - max_angular_decel_ * dt);
-
-    last_cmd_vx_ = vx;
-    last_cmd_wz_ = wz;
-
-    command.linear.x = vx;
-    command.angular.z = wz;
-
-    publisher_->publish(command);
+    const auto output = controller_->step(now_seconds());
+    geometry_msgs::msg::Twist msg;
+    msg.linear.x = output.speed;
+    msg.angular.z = output.yaw_rate;
+    publisher_->publish(msg);
 
     RCLCPP_INFO_THROTTLE(
-      get_logger(),
-      *get_clock(),
-      1000,
-      "FOLLOW: found=%s, depth=%.2f m, offset_x=%.3f, "
-      "vx=%.3f m/s, wz=%.3f rad/s",
-      following ? "yes" : "no",
-      filtered_depth_,
-      filtered_offset_x_,
-      vx,
-      wz);
+      get_logger(), *get_clock(), 500,
+      "state=%s depth=%.3f offset=%.3f vx=%.3f wz=%.3f steer_cmd=%.2f deg",
+      output.state, controller_->depth(), controller_->offset(),
+      output.speed, output.yaw_rate, output.steer_rad * 180.0 / vision_follow::kPi);
   }
 
-  double target_depth_;
-  double depth_deadband_;
-  double angular_deadband_;
-  double max_speed_;
-  double max_linear_accel_;
-  double max_linear_decel_;
-  double kp_linear_;
-  double ki_linear_;
-  double kd_linear_;
-  double kp_angular_;
-  double ki_angular_;
-  double kd_angular_;
-  double max_angular_;
-  double max_angular_accel_;
-  double max_angular_decel_;
-  double target_timeout_;
-  double filter_alpha_;
-
-  double filtered_depth_{0.0};
-  double filtered_offset_x_{0.0};
-  bool filter_initialized_{false};
-  bool depth_valid_{false};
-
-  bool found_{false};
-  bool have_target_{false};
-  std::chrono::steady_clock::time_point last_target_time_{};
-
-  double integral_linear_{0.0};
-  double integral_angular_{0.0};
-  double prev_depth_error_{0.0};
-  double prev_offset_{0.0};
-  bool prev_depth_valid_{false};
-  bool prev_offset_valid_{false};
-
-  double last_cmd_vx_{0.0};
-  double last_cmd_wz_{0.0};
-  std::chrono::steady_clock::time_point last_control_time_{};
-
+  std::unique_ptr<vision_follow::Controller> controller_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr publisher_;
   rclcpp::Subscription<car_vision::msg::Target>::SharedPtr subscription_;
   rclcpp::TimerBase::SharedPtr timer_;
@@ -302,10 +345,13 @@ private:
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
-
-  auto node = std::make_shared<VisionFollowNode>();
-  rclcpp::spin(node);
+  try {
+    rclcpp::spin(std::make_shared<VisionFollowNode>());
+  } catch (const std::exception & exception) {
+    RCLCPP_FATAL(rclcpp::get_logger("vision_follow_node"), "%s", exception.what());
+    rclcpp::shutdown();
+    return 1;
+  }
   rclcpp::shutdown();
-
   return 0;
 }
