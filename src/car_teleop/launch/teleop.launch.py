@@ -48,7 +48,7 @@ def generate_launch_description():
             description="底盘串口。固定名优先（udev 规则 /dev/stm32），也可用 /dev/ttyUSB0 或 "
                         "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"),
         DeclareLaunchArgument(
-            "launch_base", default_value="false",
+            "launch_base", default_value="true",
             description="是否启动底盘 car_base_node；底盘已在别处（如定位）启动时设为 false"),
 
         # ---- 手柄参数 ----
