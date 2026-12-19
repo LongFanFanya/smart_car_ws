@@ -1,7 +1,7 @@
 """动作执行器：解析器只产出参数，这里决定每个动作做什么。
 
 Actions 定义接口；PrintActions 是打印桩（供 llm_parse 和单测）；
-RosActions 真正接 ROS，见 car_llm.node。
+整车由 car_llm.node.Mission 单独管理任务与执行状态。
 """
 
 

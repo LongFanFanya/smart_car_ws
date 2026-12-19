@@ -21,3 +21,6 @@ firmware/smart_vehicle/MDK-ARM/*.bak
 firmware/**/*.exe
 firmware/**/FlyMcuConfig.ini
 firmware/**/ProgramLogs.txt
+
+# Local Jetson SSH destination
+/.jetson-ssh

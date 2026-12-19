@@ -2,6 +2,8 @@
 
 [项目首页](../README.md) · [实车记录](experiments.md) · [导航调优笔记](../阿克曼小车导航调优总结.md)
 
+整车联动请使用 [新版入口](../src/car_llm/README.md)。以下是各模块独立调试方法，不与整车同时启动。
+
 ## 先验证视觉控制器
 
 在 Ubuntu 22.04、ROS 2 Humble Desktop 环境中执行。只构建 `car_vision` 即可验证消息到控制的链路。此处用 ROS 2 命令行模拟目标，运行 C++ 控制器，不需要检测模型。
@@ -104,7 +106,7 @@ ros2 run tf2_ros tf2_echo base_link laser_frame
 
 雷达节点按 LD14 初始化，默认 360 格、0.05–8.0 m 过滤范围。静态变换默认零平移，需与安装外参核对。里程计发布 `odom → base_link`，雷达节点发布 `base_link → laser_frame`。建图或定位时再由 SLAM Toolbox 或 AMCL 提供 `map → odom`。
 
-**遥控**　[遥控启动文件](../src/car_teleop/launch/teleop.launch.py) 默认 `launch_base:=false`。以下命令按场景选一条。键盘模式使用 xterm，W/S 调速，A/D 转向，R 回正，空格停车。手柄默认按住使能键才运动。
+**遥控**　[遥控启动文件](../src/car_teleop/launch/teleop.launch.py) 默认 `launch_base:=true`，已有底盘时显式传入 `launch_base:=false`。以下命令按场景选一条。键盘模式使用 xterm，W/S 调速，A/D 转向，R 回正，空格停车。手柄默认按住使能键才运动。
 
 ```bash
 # 已有底盘节点

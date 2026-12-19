@@ -7,7 +7,7 @@ from urllib.request import Request, urlopen
 from . import config
 
 
-def ask(text, system=None, use_format=True, **options):
+def ask(text, system=None, use_format=True, *, schema=None, model=None, timeout=45, **options):
     """发送一次 chat 请求，返回 (完整响应 dict, 客户端耗时秒)。
 
     use_format=True 时用 config.SCHEMA 做 JSON Schema 约束输出；
@@ -19,7 +19,7 @@ def ask(text, system=None, use_format=True, **options):
     merged.update(options)
 
     payload = {
-        "model": config.MODEL,
+        "model": model or config.MODEL,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": text},
@@ -29,7 +29,7 @@ def ask(text, system=None, use_format=True, **options):
         "options": merged,
     }
     if use_format:
-        payload["format"] = config.SCHEMA
+        payload["format"] = schema or config.SCHEMA
 
     request = Request(
         config.URL,
@@ -38,7 +38,7 @@ def ask(text, system=None, use_format=True, **options):
         method="POST",
     )
     start = time.perf_counter()
-    with urlopen(request, timeout=120) as response:
+    with urlopen(request, timeout=timeout) as response:
         result = json.load(response)
     return result, time.perf_counter() - start
 

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>工位地图 · 全图搜索预览</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#132c36;font:15px/1.65 system-ui,"PingFang SC",sans-serif}main{max-width:1180px;padding:32px 26px;margin:auto}h1{font-size:30px;margin:4px 0 14px}header,nav,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}header{border-bottom:1px solid #c7d4d6;color:#006b60;letter-spacing:.09em;font-size:13px;padding-bottom:10px}section{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(300px,1fr);gap:24px}article,aside{min-width:0;border:1px solid #dde6e6;background:white;border-radius:14px;padding:21px}canvas{width:100%;display:block;cursor:crosshair}button{font:inherit;padding:6px 12px;border-radius:7px;border:1px solid #cad6d7;color:#183741;background:white;cursor:pointer}button:hover,button.current{color:white;background:#006b60}button:disabled{opacity:.35}input{width:100%;accent-color:#027c6d;margin:16px 0}small,p{color:#536973;font-size:13px}strong{font-size:24px;font-variant-numeric:tabular-nums}aside>div{padding:11px 0}h2{font-size:17px;margin:0}p{margin:6px 0}hr{border:0;border-top:1px solid #dde6e6;margin:12px 0}progress{width:100%;accent-color:#00877d;height:9px}#keys{display:flex;gap:6px;flex-wrap:wrap;max-height:180px;overflow:auto}#keys button{padding:3px 10px;font-size:13px}#legend{display:flex;flex-wrap:wrap;gap:12px;color:#495d68;font-size:13px;margin-top:12px}i{display:inline-block;width:10px;height:10px;margin-right:5px}#pose{font-family:ui-monospace,monospace;font-size:14px}footer{padding:12px 0;color:#506471;font-size:13px}@media(max-width:780px){main{padding:16px}section{grid-template-columns:1fr}article,aside{padding:13px}h1{font-size:23px}}
+</style>
+<main><header><b>SMART CAR　/　巡检规划</b><span>离线 · 静态视场估算</span></header>
+<h1>工位地图上的观察点与盲区</h1>
+<section><article><canvas id="map" aria-label="地图上带方向的候选观察点，可点击切换"></canvas>
+<div id="legend"><span><i style="background:#1c3442"></i>障碍</span><span><i style="background:#c5cfd5"></i>未知</span><span><i style="background:#efd3a0"></i>候选盲区</span><span><i style="background:#97ddce"></i>累计可见</span><span><i style="background:#11796d"></i>本点可见</span><span>◆ 起点</span></div>
+</article><aside>
+<h2>全部观察点的理论覆盖</h2>
+<div class="row"><span>占全图空闲样本</span><strong id="all"></strong></div>
+<div class="row"><span>占候选可见样本</span><strong id="possible"></strong></div>
+<p id="explain"></p><hr>
+<nav><button id="prev">上一点</button><strong id="counter"></strong><button id="next">下一点</button></nav>
+<input id="range" type="range" min="1" aria-label="选择第几个观察点">
+<h2 id="pose"></h2><p id="detail"></p><progress id="progress"></progress>
+<div id="keys"></div><hr>
+<h2>规划条件</h2><p id="params"></p><p>选择序号或点击地图查看镜头方向和新增视野。编号表示访问次序，行驶路径由 Nav2 在线规划。</p>
+</aside></section><footer>仅展示静态地图上无遮挡的视场样本，未计入相机高度、动态遮挡和模型漏检。未连接车辆，不能用于下发运动指令。</footer></main>
+<script>
+const d=DATA_JSON;
+const el=id=>document.getElementById(id), n=d.views.length, m=el('map'), ctx=m.getContext('2d'), scale=10;
+m.width=d.w*scale;m.height=d.h*scale;
+const pct=(a,b)=>(100*a/b).toFixed(1)+'%', f=x=>x.toFixed(2);
+el('all').textContent=pct(d.union,d.samples.length);el('possible').textContent=pct(d.union,d.stats.possible);
+el('explain').textContent='全图 '+d.samples.length+' 个空闲样本中，候选视角能看到 '+d.stats.possible+' 个，所选 '+n+' 个观察点合计能看到 '+d.union+' 个。';
+el('params').textContent='模拟起点 ('+d.start.map(f).join(', ')+')　分辨率 '+d.res+' m/格。水平视场 '+d.config.hfov+'°，距离 '+d.config.near+'–'+d.config.far+' m。';
+const slider=el('range'), possible=new Set(d.potential);slider.max=n;
+const keys=d.views.map((v,i)=>{let b=document.createElement('button');b.textContent=i+1;b.onclick=()=>show(i);el('keys').appendChild(b);return b});
+let current=n-1;
+function cell(k,c){ctx.fillStyle=c;ctx.fillRect((k%d.w)*scale,(d.h-1-Math.floor(k/d.w))*scale,scale,scale)}
+function pos(p){return [(p[0]+.5)*scale,(d.h-.5-p[1])*scale]}
+function show(index){
+ current=Math.min(n-1,Math.max(0,index));slider.value=current+1;
+ const v=d.views[current], seen=new Set();for(let i=0;i<current;i++)for(let k of d.views[i].cells)seen.add(k);
+ const before=seen.size;d.grid.forEach((t,k)=>cell(k,t<0?'#c5cfd5':t===0?'#f9faf8':'#1c3442'));
+ d.samples.forEach(k=>cell(k,possible.has(k)?'#dfeae9':'#efd3a0'));seen.forEach(k=>cell(k,'#97ddce'));
+ v.cells.forEach(k=>{seen.add(k);cell(k,'#11796d')});
+ ctx.save();ctx.translate(...pos(d.home));ctx.rotate(Math.PI/4);ctx.fillStyle='#111';ctx.fillRect(-14,-14,28,28);ctx.restore();
+ function draw(ii){const p=d.views[ii].p,[x,y]=pos(p),sel=ii===current;
+ ctx.save();ctx.translate(x,y);ctx.fillStyle=sel?'#d74719':ii<current?'#0c685e':'#405b80';ctx.strokeStyle='white';ctx.lineWidth=3;
+ ctx.beginPath();ctx.arc(0,0,sel?31:23,0,2*Math.PI);ctx.fill();ctx.stroke();ctx.save();ctx.rotate(-p[2]);ctx.beginPath();ctx.moveTo(sel?51:39,0);ctx.lineTo(sel?27:20,-12);ctx.lineTo(sel?27:20,12);ctx.closePath();ctx.fill();ctx.restore();
+ ctx.fillStyle='white';ctx.font='bold '+(sel?30:23)+'px system-ui';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(String(ii+1),0,1);ctx.restore()}
+ keys.forEach((b,i)=>{b.className=i===current?'current':'';if(i!==current)draw(i)});draw(current);
+ el('prev').disabled=current===0;el('next').disabled=current===n-1;
+ el('counter').textContent=(current+1)+' / '+n;el('pose').textContent='x '+f(v.pose[0])+' m　y '+f(v.pose[1])+' m　朝向 '+Math.round(v.pose[2]*180/Math.PI)+'°';
+ el('detail').textContent='本点新增 '+(seen.size-before)+' 个样本，累计 '+seen.size+' 个，占全图 '+pct(seen.size,d.samples.length)+'。';
+ el('progress').max=d.samples.length;el('progress').value=seen.size;
+}
+el('prev').onclick=()=>show(current-1);el('next').onclick=()=>show(current+1);slider.oninput=()=>show(Number(slider.value)-1);
+m.onclick=e=>{const b=m.getBoundingClientRect(),x=(e.clientX-b.left)*m.width/b.width,y=(e.clientY-b.top)*m.height/b.height;let closest=Infinity,i=0;d.views.forEach((v,j)=>{let [a,b]=pos(v.p),dist=Math.hypot(x-a,y-b);if(dist<closest){i=j;closest=dist}});show(i)};
+show(n-1);
+</script></html>

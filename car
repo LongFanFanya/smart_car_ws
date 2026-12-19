@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -eo pipefail
+cd -P "$(dirname "$0")"
+root="$PWD"
+task=${1:-demo}
+shift || true
+export PYTHONDONTWRITEBYTECODE=1
+offline_check() {
+  PYTHONPATH="$root/src/car_llm" python3 -m unittest discover -s src/car_llm/test
+  python3 tools/test_control.py
+  PYTHONPATH="$root/src/car_llm" python3 -m car_llm.demo
+  PYTHONPATH="$root/src/car_llm" python3 tools/preview_sweep.py
+}
+case "$task" in
+  sweep) PYTHONPATH="$root/src/car_llm" exec python3 tools/preview_sweep.py "$@" ;;
+  demo) PYTHONPATH="$root/src/car_llm" exec python3 -m car_llm.demo ;;
+  test) offline_check; exit ;;
+  build|check|inspect|drive|stop|map|save-map|ros-test) ;;
+  *) echo '用法 ./car demo | sweep | test | build | check | ros-test | inspect | drive | stop | map | save-map'; exit 2 ;;
+esac
+if [[ ! -f /opt/ros/humble/setup.bash ]]; then echo '需要 Jetson/Ubuntu ROS 2 Humble。Mac 上使用 ./car test'; exit 2; fi
+export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID="${CAR_DOMAIN:-63}"
+source /opt/ros/humble/setup.bash
+if [[ "$task" = build ]]; then
+  offline_check
+  export CMAKE_BUILD_PARALLEL_LEVEL=2
+  colcon build --symlink-install --executor sequential --packages-up-to car_llm --cmake-args -DBUILD_TESTING=OFF
+fi
+if [[ ! -f install/local_setup.bash ]]; then echo '请先运行 ./car build'; exit 2; fi
+source "$root/install/local_setup.bash"
+if [[ "$(ros2 pkg prefix car_llm)" != "$root/install/car_llm" ]]; then echo "工作区混用，请在当前目录重新编译"; exit 2; fi
+map="${CAR_MAP:-$root/src/car_slam/map/map_1796660080.yaml}"
+base="${CAR_BASE:-/dev/stm32}"
+if [[ ! -e "$base" && -z "${CAR_BASE:-}" ]]; then base=/dev/ttyUSB0; fi
+lidar="${CAR_LIDAR:-/dev/ttyTHS1}"
+camera="${CAR_CAMERA:-true}"
+py="${CAR_PYTHON:-$HOME/car_vision/.venv_depth26/bin/python3}"
+detector="${CAR_DETECTOR:-$HOME/car_vision/scripts/follow_target.py}"
+source_id="${CAR_SOURCE:-0}"
+target="${CAR_TARGET:-bottle}"
+enable="${CAR_ENABLE:-5}"
+model="${CAR_MODEL:-qwen3:4b}"
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
+export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-true}"
+if [[ "$task" = build || "$task" = check ]]; then
+  for pkg in nav2_amcl nav2_planner nav2_smac_planner nav2_regulated_pure_pursuit_controller nav2_controller nav2_behaviors nav2_bt_navigator nav2_lifecycle_manager nav2_map_server nav2_waypoint_follower car_vision car_base car_slam car_teleop car_llm; do
+    ros2 pkg prefix "$pkg" >/dev/null
+  done
+  ros2 launch car_llm mission.launch.py --show-args >/dev/null
+  ros2 run car_llm llm_node --help >/dev/null
+  python3 -c 'from car_llm.locations import map_id; import sys; print("地图",map_id(sys.argv[1])[:12])' "$map"
+  for extra in joy rviz2 slam_toolbox; do ros2 pkg prefix "$extra" >/dev/null || echo "可选组件未安装 $extra"; done
+  for path in "$base" "$lidar" "/dev/video$source_id" "$py" "$detector"; do
+    if [[ -r "$path" ]]; then echo "可读 $path"; else echo "未就绪 $path"; fi
+  done
+  if [[ -x "$py" && -f "$detector" ]]; then
+    "$py" -c 'import car_vision.msg, rclpy, cv2; print("检测器 Python 基础导入成功")'
+  fi
+  python3 tools/model_check.py "$model" || echo "Ollama 校验未通过，仍可验证 /rule 模式"
+  exit 0
+fi
+if [[ "$task" = ros-test ]]; then
+  export ROS_DOMAIN_ID=84
+  exec timeout 65s python3 tools/ros_smoke.py "$map"
+fi
+if [[ "$task" = stop ]]; then exec ros2 service call /car_llm/stop std_srvs/srv/Trigger '{}'; fi
+if [[ "$task" = save-map ]]; then
+  out="$HOME/smart-map-$(date +%Y%m%d-%H%M%S)"
+  echo "$out.yaml"
+  exec ros2 run nav2_map_server map_saver_cli -f "$out"
+fi
+exec 9>"$HOME/.smart-car-bringup.lock"
+flock -n 9 || { echo '已有整车实例，请先退出'; exit 1; }
+for port in "$base" "$lidar"; do
+  [[ -c "$port" && -r "$port" && -w "$port" ]] || { echo "无法使用串口 $port"; exit 2; }
+  if command -v fuser >/dev/null && fuser -s "$port"; then echo "串口被占用 $port"; exit 2; fi
+done
+mapping=false
+if [[ "$task" = map ]]; then mapping=true; camera=false; fi
+if [[ "$camera" = true ]]; then
+  [[ -x "$py" && -f "$detector" ]] || { echo '缺少板端相机脚本或环境，见 README'; exit 2; }
+fi
+opts=()
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --rules ) ]]; then echo "只允许附加 --rules"; exit 2; fi
+if [[ "$task" = map ]]; then
+  opts+=(--drive --mapping)
+  echo "建图模式。仅允许手柄，另一个终端用 ./car save-map 保存。"
+elif [[ "$task" = drive ]]; then
+  opts+=(--drive)
+  echo '实车模式，检查急停与手柄映射。按住使能可接管。自主任务需要 /go。'
+else
+  echo '静态模式，不向底盘发运动命令。'
+fi
+mkdir -p "$HOME/.smart_car"
+log="$HOME/.smart_car/launch-$(date +%Y%m%d-%H%M%S).log"
+echo "启动日志 $log"
+exec python3 tools/bringup.py "$log" "$map" "$model" "$target" "$enable" "${opts[@]}" "$@" --launch \
+  mapping:="$mapping" map:="$map" serial_port:="$base" lidar_port:="$lidar" target:="$target" camera:="$camera" \
+  python:="$py" script:="$detector" enable:="$enable" source:="$source_id" \
+  rviz:="${CAR_RVIZ:-true}" joy:="${CAR_JOY:-true}"

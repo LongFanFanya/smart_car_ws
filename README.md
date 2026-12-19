@@ -1,5 +1,11 @@
 # 阿克曼智能小车｜STM32 底盘控制、ROS 2 导航与视觉跟随
 
+**[整车任务与检查指南](src/car_llm/README.md)** · [本版检查记录](docs/mission-check.md) · [Mac 离线检查](Check-Car.command) · [部署到 Jetson](Deploy-Jetson.command)
+
+**[全图搜索交互预览](docs/sweep.html)** · 在 Mac 运行 `./car sweep` 后，用浏览器打开 `log/sweep.html`。Jetson 完成定位后，在整车终端输入 `/sweep` 自动选点找物，或用 `/survey` 只遍历观察点。两者都无需预先登记地点。预览按静态地图估算，真实通行和识别效果待测。
+
+新增中文多站任务、手柄接管与停车保护。在仓库根目录执行 `./car demo` 可回放“门口找瓶子 → 窗边复查 → 未发现返航”。本版整车联动尚待 Jetson 和实车验证。下方实拍来自原有分项实验。
+
 **ROS 2 Humble · C++17 · NVIDIA Jetson Orin Nano Super · STM32F103RC / C · LD14**
 
 Jetson 根据激光雷达和轮式里程计建图、定位、规划绕障路径，STM32 以 200 Hz 调节左右后轮速度。两端通过串口交换运动指令和实测轮速。另一组实验用相机识别水瓶，根据目标偏移和深度估计控制小车靠近。
@@ -43,7 +49,7 @@ Jetson 根据激光雷达和轮式里程计建图、定位、规划绕障路径�
 
 [![水瓶跟随实拍和检测窗口，绿色框为识别结果，竖线标出画面中心](docs/media/vision.gif)](docs/experiments.md)
 
-## 系统结构
+## 原有分项实验的系统结构
 
 ```mermaid
 flowchart LR
@@ -61,7 +67,7 @@ flowchart LR
     B -->|里程计与 TF| N
 ```
 
-导航、视觉跟随和遥控分别运行。它们共享 `/cmd_vel`，当前工作区没有自动仲裁或巡航到视觉跟随的自动切换。
+分项启动文件共享 `/cmd_vel`，应分别运行。整车模式通过 [car_llm](src/car_llm/README.md) 隔离各路速度，实施仲裁和停车后切换。
 
 | 模块 | 代码入口 |
 | --- | --- |

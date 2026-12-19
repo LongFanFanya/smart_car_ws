@@ -5,7 +5,7 @@
 - place：SLAM 地图上的已知航点，用你能脱口而出的中文叫法，方便语音/文本指令。
 两者走完全不同的下游（视觉跟随 vs Nav2 导航），别混。
 
-改 PLACE_NAMES / PLACE_POSES 时，下方 SYSTEM 里的 navigate 示例会自动同步（用前两个地点名），
+改 PLACE_NAMES 时，下方 SYSTEM 里的 navigate 示例会自动同步（用前两个地点名），
 其余示例与地点无关，无需改。
 """
 import json
@@ -18,16 +18,13 @@ ACTIONS = ["navigate", "approach", "find", "stop", "clarify", "unsupported"]
 TARGETS = ["bottle", "chair", "none"]   # 物体：YOLO 类别名，英文
 
 # 地点：改成你地图上真实存在的航点叫法（不含 "none"）。
-PLACE_NAMES = ["门口", "充电桩", "工位A"]
+PLACE_NAMES = ["门口", "充电桩", "工位A", "窗边"]
 PLACES = PLACE_NAMES + ["none"]
 
 # 地点名 -> 地图位姿 (x, y, yaw)，单位米/弧度。坐标必须来自你 SLAM 地图实测。
-# navigate 执行时用这里查表，把地名换成 Nav2 目标 pose。
-PLACE_POSES = {
-    "门口": (0.00, 0.00, 0.0),
-    "充电桩": (3.00, -1.00, 3.1416),
-    "工位A": (1.50, 2.00, 0.0),
-}
+# 单句解析演示不执行导航，整车按地图独立登记。
+# 旧版示例坐标未实测，不启用。整车按地图从 locations.json 读取。
+PLACE_POSES = {}
 
 # ---- JSON Schema（模型结构化输出的约束）----
 SCHEMA = {
